@@ -223,6 +223,27 @@ def load_models():
     if missing:
         raise RuntimeError("No cargaron estos componentes: " + ", ".join(missing))
 
+def send_telegram(results):
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+    lines = ["🏀 NBA DAILY LAB — PREDICCIONES"]
+
+    for r in results:
+        lines.append(
+            f'\n{r["Partido"]}\n'
+            f'ML local: {r["ML local %"]}%\n'
+            f'ML visitante: {r["ML visitante %"]}%\n'
+            f'Total {r["Línea total"]}: '
+            f'Under {r["Under %"]}% | Over {r["Over %"]}%'
+        )
+
+    response = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        json={"chat_id": chat_id, "text": "\n".join(lines)},
+        timeout=30,
+    )
+    response.raise_for_status()
 
 def run():
     fixtures, df_odds = load_odds()
@@ -291,6 +312,8 @@ def run():
     out_json.write_text(
         json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+    send_telegram(results)
     print(df.to_string(index=False))
     print(f"\nGuardado: {out_csv}")
     print(f"Guardado: {out_json}")
