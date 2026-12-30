@@ -71,56 +71,96 @@ def american_price(value):
     except (TypeError, ValueError):
         return None
 
-
 def load_odds():
-    fixtures = api_get("fixtures", {
-        "tournamentId": TOURNAMENT_ID,
-        "statusId": 0,
-        "hasOdds": "true",
-        "bookmakers": BOOKMAKER,
-    })
     odds_data = api_get("odds-by-tournaments", {
         "tournamentIds": TOURNAMENT_ID,
         "bookmaker": BOOKMAKER,
         "verbosity": 3,
     })
     catalog = api_get("markets", {"sportId": SPORT_ID})
-    if not fixtures:
-        raise RuntimeError("OddsPapi no devolvió partidos futuros con cuotas.")
-    if not odds_data:
-        raise RuntimeError("OddsPapi no devolvió cuotas para el torneo NBA.")
-    if not catalog:
-        raise RuntimeError("OddsPapi devolvió un catálogo de mercados vacío.")
 
-    catalog_map = {str(m["marketId"]): m for m in catalog if "marketId" in m}
+    if isinstance(catalog, dict):
+        catalog = catalog.get("data", [])
+
+    catalog_map = {
+        str(m["marketId"]): m
+        for m in catalog if m.get("marketId") is not None
+    }
+
     records = []
+
     for game in odds_data:
-        game_name = game.get("name", "")
-        for bookmaker in game.get("bookmakers", []):
-            if bookmaker.get("name", "").lower() != BOOKMAKER:
+        name = f'{game["participant1Name"]} vs {game["participant2Name"]}'
+        markets = game.get("bookmakerOdds", {}).get(BOOKMAKER, {}).get("markets", {})
+
+        for mid, market in markets.items():
+            info = catalog_map.get(str(mid), {})
+            tipo = info.get("marketType")
+
+            if tipo == "totals" and info.get("period") != "result":
                 continue
-            for market in bookmaker.get("markets", []):
-                market_type = catalog_map.get(str(market.get("marketId")), {}).get("marketType")
-                if market_type not in {"moneyline", "spreads", "totals"}:
+            if tipo not in ("moneyline", "totals"):
+                continue
+
+            labels = {
+                str(o["outcomeId"]): o["outcomeName"]
+                for o in info.get("outcomes", [])
+            }
+
+            for oid, outcome in market.get("outcomes", {}).items():
+                label = labels.get(str(oid))
+                if label not in ("1", "2", "Over", "Under"):
                     continue
-                for outcome in market.get("players", []):
-                    if not outcome.get("active", True) or not outcome.get("mainLine", True):
+
+                for p in outcome.get("players", {}).values():
+                    if not p.get("active") or not p.get("mainLine"):
                         continue
-                    price = outcome.get("priceAmerican", outcome.get("price"))
+
                     records.append({
-                        "partido": game_name,
-                        "mercado": market_type,
-                        "linea": outcome.get("handicap"),
-                        "seleccion": str(outcome.get("name", "")),
-                        "outcome_id": outcome.get("outcomeId"),
-                        "momio": american_price(price),
+                        "partido": name,
+                        "mercado": tipo,
+                        "linea": info.get("handicap") if tipo == "totals" else None,
+                        "seleccion": label,
+                        "momio": american_price(p.get("priceAmerican")),
                     })
 
     df = pd.DataFrame(records)
     if df.empty:
         raise RuntimeError("No se encontraron cuotas principales de FanDuel.")
-    return fixtures, df
 
+    return odds_data, df
+
+
+def make_odds_dict(fixtures, df):
+    games, odds_dict = [], {}
+
+    for f in fixtures:
+        home = f["participant1Name"]
+        away = f["participant2Name"]
+        name = f"{home} vs {away}"
+        rows = df[df["partido"] == name]
+
+        ml = rows[rows["mercado"] == "moneyline"]
+        totals = rows[rows["mercado"] == "totals"]
+
+        h = ml[ml["seleccion"] == "1"]
+        a = ml[ml["seleccion"] == "2"]
+        lines = pd.to_numeric(totals["linea"], errors="coerce").dropna().unique()
+
+        if len(h) != 1 or len(a) != 1 or len(lines) != 1:
+            continue
+
+        games.append((home, away))
+        odds_dict[f"{home}:{away}"] = {
+            home: {"money_line_odds": float(h.iloc[0]["momio"])},
+            away: {"money_line_odds": float(a.iloc[0]["momio"])},
+            "under_over_odds": float(lines[0]),
+        }
+
+    if not games:
+        raise RuntimeError("No hay partidos con cuotas ML y Totales completas.")
+
+    return games, odds_dict
 
 def normalize_team_pair(game_name: str):
     parts = [p.strip() for p in game_name.split(" vs ")]
